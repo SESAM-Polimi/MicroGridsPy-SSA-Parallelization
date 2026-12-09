@@ -144,3 +144,28 @@ def test_reproduces_matteo_ago():
                                 calibration="clusters", rank="cells")
     for column in ("p", "income_nominal_pc", "income_ppp_pc"):
         np.testing.assert_allclose(out[column], ref[column], rtol=1e-12, equal_nan=True)
+
+
+def test_three_levels_person_household_cluster():
+    s = _sample().assign(h_tier1=[500, 1000, 30, np.nan], h_tier2=[500, 3000, 30, np.nan],
+                         h_tier3=0, h_tier4=0, h_tier5=0)
+    inc = income.compute_income(s, None, pd.Series(0.45, index=s.index), (1000.0, 3000.0))
+    levels = income.add_levels(s, inc, persons_per_household=5.0)
+    np.testing.assert_allclose(levels["households"], [1000, 4000, 60, 0])
+    np.testing.assert_allclose(levels["income_nominal_hh"], inc["income_nominal_pc"] * 5.0)
+    np.testing.assert_allclose(levels["income_ppp_cluster"], inc["income_ppp_pc"] * s["pop_sum"])
+    # the clusters' incomes add up to GNI per capita times the population (decision 2)
+    people = inc["type"] != "school"
+    assert levels.loc[people, "income_nominal_cluster"].sum() == pytest.approx(1000.0 * s.loc[people, "pop_sum"].sum())
+
+
+def test_household_size_is_the_generators():
+    table = pd.read_csv(REPO / "sample_generation" / "tables" / "household_size_undesa2022.csv").set_index("iso3")
+    assert income.household_size("AGO") == table.loc["AGO", "household_size"]
+
+
+def test_weighted_gini_and_quantile():
+    assert income.weighted_gini([1.0, 1.0, 1.0], [1, 2, 3]) == pytest.approx(0.0)
+    assert income.weighted_gini([0.0, 1.0], [1, 1]) == pytest.approx(0.5)            # two people, one has all
+    assert income.weighted_gini([1.0, 3.0], [1, 1]) == pytest.approx(income.weighted_gini([1.0, 1.0, 3.0, 3.0], [1, 1, 1, 1]))
+    assert income.weighted_quantile([1.0, 2.0, 3.0], [1, 1, 1], 0.5) == pytest.approx(2.0)

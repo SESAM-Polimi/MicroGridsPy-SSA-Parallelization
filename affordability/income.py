@@ -2,6 +2,9 @@
 
     python affordability/income.py AGO --inputs /path/to/analysis_tables
 
+Output: income per person (_pc), per household (_hh) and per cluster (_cluster) for every
+non-school cluster, and a summary of plausibility figures (see affordability/README.md).
+
 Method (Hruschka et al. 2015, Bull World Health Organ 93:483-490, adapted to gridded data):
 each cluster gets a wealth percentile p from its Relative Wealth Index (RWI, Chi et al. 2022):
 the clusters are ordered by RWI and p is the share of the country's population (pop_sum, schools
@@ -36,6 +39,7 @@ Differences from income_add.py, none of which changes a number on AGO (tests/tes
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from dataclasses import dataclass
@@ -47,6 +51,9 @@ from scipy.stats import norm
 
 TABLES = Path(__file__).resolve().parent / "tables"
 GNI_TABLE = TABLES / "gni.csv"
+# the household sizes the sample generator used (UN DESA 2022, latest observation)
+HOUSEHOLD_TABLE = Path(__file__).resolve().parents[1] / "sample_generation" / "tables" / "household_size_undesa2022.csv"
+TIERS = [f"h_tier{i}" for i in range(1, 6)]
 INPUTS_ENV = "MGPY2_ANALYSIS_INPUTS"
 
 GAMMA = 0.32            # Pareto weight: Hruschka et al. 2015 best fit to poverty headcounts
@@ -203,6 +210,63 @@ def compute_income(sample: pd.DataFrame, cells_rwi, gini: pd.Series, gni: tuple[
     return out
 
 
+def household_size(country: str, table: Path = HOUSEHOLD_TABLE) -> float:
+    sizes = pd.read_csv(table).set_index("iso3")["household_size"]
+    if country not in sizes.index:
+        raise SystemExit(f"{country}: no household size in {table}")
+    return float(sizes[country])
+
+
+def add_levels(sample: pd.DataFrame, income: pd.DataFrame, persons_per_household: float) -> pd.DataFrame:
+    """Income at the three levels of a cluster: per person (_pc), per household (_hh) and for the
+    whole cluster (_cluster). Households are the sample's own (sum of h_tier1..5), which the
+    generator set to pop_sum / household size."""
+    out = pd.DataFrame(index=income.index)
+    out["households"] = sample[TIERS].fillna(0).sum(axis=1)
+    out["household_size"] = persons_per_household
+    for kind in ("nominal", "ppp"):
+        per_person = income[f"income_{kind}_pc"]
+        out[f"income_{kind}_hh"] = per_person * persons_per_household
+        out[f"income_{kind}_cluster"] = per_person * sample["pop_sum"]
+    return out
+
+
+def weighted_quantile(values, weights, q):
+    order = np.argsort(values)
+    values, weights = np.asarray(values)[order], np.asarray(weights)[order]
+    position = (np.cumsum(weights) - 0.5 * weights) / weights.sum()
+    return float(np.interp(q, position, values))
+
+
+def weighted_gini(values, weights):
+    order = np.argsort(values)
+    values, weights = np.asarray(values)[order], np.asarray(weights)[order]
+    people = np.cumsum(weights) / weights.sum()
+    income = np.cumsum(values * weights) / (values * weights).sum()
+    return float(1 - np.sum((income + np.r_[0, income[:-1]]) * np.diff(np.r_[0, people])))
+
+
+def summarise(result: pd.DataFrame, country: str, gni: tuple[float, float]) -> dict:
+    """Plausibility figures, per person: the mean must equal GNI per capita by construction; the
+    Gini of the cluster incomes should come close to (and below) the regional Gini going in, the
+    gap being inequality inside clusters."""
+    people = result["type"] != "school"
+    w = result.loc[people, "pop_sum"].to_numpy(float)
+    x = result.loc[people, "income_nominal_pc"].to_numpy(float)
+    p = result.loc[people, "p"].to_numpy(float)
+    return {
+        "country": country, "clusters": int(people.sum()), "population": float(w.sum()),
+        "households": float(result.loc[people, "households"].sum()),
+        "gni_nominal_pc": gni[0], "gni_ppp_pc": gni[1],
+        "mean_nominal_pc": float(np.average(x, weights=w)),
+        "median_nominal_pc": weighted_quantile(x, w, 0.5),
+        "p10_nominal_pc": weighted_quantile(x, w, 0.1), "p90_nominal_pc": weighted_quantile(x, w, 0.9),
+        "gini_in": float(np.average(result.loc[people, "gini"], weights=w)),
+        "gini_between_clusters": weighted_gini(x, w),
+        "population_at_clip_pct": float(100 * w[(p <= P_CLIP[0]) | (p >= P_CLIP[1])].sum() / w.sum()),
+    }
+
+
 def run(sample: pd.DataFrame, country: str, inputs: AnalysisInputs) -> pd.DataFrame:
     import geopandas as gpd
 
@@ -210,7 +274,8 @@ def run(sample: pd.DataFrame, country: str, inputs: AnalysisInputs) -> pd.DataFr
     polygons = gpd.read_file(inputs.gini_polygons)
     gini = assign_gini(sample, polygons, country)
     income = compute_income(sample, None, gini["gini"], national_gni(country))
-    return pd.concat([sample, gini, income], axis=1)
+    levels = add_levels(sample, income, household_size(country))
+    return pd.concat([sample, gini, income, levels], axis=1)
 
 
 def main(argv=None):
@@ -227,8 +292,15 @@ def main(argv=None):
     sample_path = args.sample or Path(__file__).resolve().parents[1] / "data" / "sample_input_2025" / country / "advanced_sample.csv"
     result = run(pd.read_csv(sample_path, low_memory=False), country, AnalysisInputs.for_country(args.inputs, country))
     out = args.out or sample_path.with_name(f"{country}_clusters_income.csv")
+    out.parent.mkdir(parents=True, exist_ok=True)
     result.to_csv(out, index=False)
-    print(f"{country}: {int(result['p'].notna().sum())} clusters with income -> {out}")
+    summary = summarise(result, country, national_gni(country))
+    out.with_name(out.stem + "_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(f"{country}: {summary['clusters']} clusters with income -> {out}")
+    print(f"  per person: mean {summary['mean_nominal_pc']:,.0f} USD (GNI {summary['gni_nominal_pc']:,.0f}), "
+          f"median {summary['median_nominal_pc']:,.0f}, P10 {summary['p10_nominal_pc']:,.0f}, P90 {summary['p90_nominal_pc']:,.0f}")
+    print(f"  Gini between clusters {summary['gini_between_clusters']:.2f} (regional Gini in {summary['gini_in']:.2f}); "
+          f"population at the percentile clip {summary['population_at_clip_pct']:.1f} %")
 
 
 if __name__ == "__main__":
