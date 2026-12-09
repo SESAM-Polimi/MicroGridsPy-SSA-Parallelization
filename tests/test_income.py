@@ -60,6 +60,22 @@ def test_percentile_from_cells_follows_searchsorted():
     np.testing.assert_allclose(p, [0.25, 0.25, 0.625, 0.625, 1.0, 1.0])
 
 
+def test_percentile_from_people():
+    # populations 100, 300, 100 (ties share one p), 500; total 1000
+    p = income.percentile_from_people([0.1, -0.2, 0.1, -0.5, 0.9], [50, 300, 50, 100, 500])
+    np.testing.assert_allclose(p, [0.45, 0.25, 0.45, 0.05, 0.75])
+
+
+def test_people_rank_puts_each_share_of_people_at_its_percentile():
+    """With the people rank, the share of the population below percentile q is about q."""
+    rng = np.random.default_rng(1)
+    pop = rng.lognormal(7, 1.5, 5000)
+    rwi = rng.normal(size=5000) + 0.5 * np.log(pop)        # big clusters tend to be richer
+    p = income.percentile_from_people(rwi, pop)
+    for q in (0.1, 0.5, 0.9):
+        assert pop[p < q].sum() / pop.sum() == pytest.approx(q, abs=0.02)
+
+
 def _sample():
     return pd.DataFrame({"cat": ["GHSL_1", "GHSL_2", "SPARSE_1", "SCHOOL_1"],
                          "lat": [0.0, 0.0, 0.0, 0.0], "lon": [0.0, 0.0, 0.0, 0.0],
@@ -68,10 +84,10 @@ def _sample():
 
 def test_compute_income_calibrates_on_people_and_skips_schools():
     s = _sample()
-    out = income.compute_income(s, cells_rwi=np.linspace(-1.5, 1.5, 101), gini=pd.Series(0.45, index=s.index),
-                                gni=(1000.0, 3000.0))
+    out = income.compute_income(s, cells_rwi=None, gini=pd.Series(0.45, index=s.index), gni=(1000.0, 3000.0))
     people = out["type"] != "school"
     pop = s.loc[people, "pop_sum"]
+    np.testing.assert_allclose(out.loc[[2, 0, 1], "p"], [0.02, (300 + 2500) / 25300, (5300 + 10000) / 25300])  # 150/25300 clipped
     assert out.loc[~people, ["p", "income_nominal_pc"]].isna().all().all()
     assert np.average(out.loc[people, "income_nominal_pc"], weights=pop) == pytest.approx(1000.0)
     assert np.average(out.loc[people, "income_ppp_pc"], weights=pop) == pytest.approx(3000.0)
@@ -80,7 +96,7 @@ def test_compute_income_calibrates_on_people_and_skips_schools():
 def test_legacy_calibration_on_clusters():
     s = _sample()
     out = income.compute_income(s, np.linspace(-1.5, 1.5, 101), pd.Series(0.45, index=s.index), (1000.0, 3000.0),
-                                calibration="clusters")
+                                calibration="clusters", rank="cells")
     assert out.loc[out["type"] != "school", "income_nominal_pc"].mean() == pytest.approx(1000.0)
     assert (np.diff(out.loc[[2, 0, 1], "income_nominal_pc"]) > 0).all()
 
@@ -89,7 +105,7 @@ def test_missing_rwi_stops():
     s = _sample()
     s.loc[0, "rwi"] = np.nan
     with pytest.raises(SystemExit, match="RWI missing"):
-        income.compute_income(s, np.linspace(-1, 1, 11), pd.Series(0.4, index=s.index), (1000.0, 3000.0))
+        income.compute_income(s, None, pd.Series(0.4, index=s.index), (1000.0, 3000.0))
 
 
 def test_assign_gini_inside_border_and_nearest():
@@ -125,6 +141,6 @@ def test_reproduces_matteo_ago():
     assert differs.sum() == 7
 
     out = income.compute_income(sample, pd.read_csv(inputs.rwi_cells)["rwi"], ref["gini"], income.national_gni("AGO"),
-                                calibration="clusters")
+                                calibration="clusters", rank="cells")
     for column in ("p", "income_nominal_pc", "income_ppp_pc"):
         np.testing.assert_allclose(out[column], ref[column], rtol=1e-12, equal_nan=True)

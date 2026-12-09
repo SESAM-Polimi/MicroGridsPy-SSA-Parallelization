@@ -3,8 +3,14 @@
     python affordability/income.py AGO --inputs /path/to/analysis_tables
 
 Method (Hruschka et al. 2015, Bull World Health Organ 93:483-490, adapted to gridded data):
-each cluster gets a wealth percentile p from its Relative Wealth Index (RWI, Chi et al. 2022),
-and its income per person is the value at p of a distribution with the regional Gini
+each cluster gets a wealth percentile p from its Relative Wealth Index (RWI, Chi et al. 2022):
+the clusters are ordered by RWI and p is the share of the country's population (pop_sum, schools
+excluded) living in poorer clusters, plus half the cluster's own (decision 1, checklist D18).
+Hruschka et al. rank the households (and, in their main specification, the individuals) of a
+nationally representative survey; ranking people, not places, is the same idea on gridded data.
+income_add.py ranked the cluster among the country's RWI map cells, each cell counting once
+whatever its population (rank="cells"); in AGO that put 78 % of the people at the top clip.
+Each cluster's income per person is the value at p of a distribution with the regional Gini
 (Kummu et al. 2025, disposable income), combined from a log-normal and a Pareto distribution:
 
     W(p) = W_lognormal(p) ** (1 - GAMMA) * W_pareto(p) ** GAMMA,    GAMMA = 0.32
@@ -15,7 +21,7 @@ D16. income_add.py used the unweighted mean over clusters (calibration="clusters
 AGO put the mean income per person at 1.86 times GNI. Schools get no income.
 
 Inputs, from the sample row: cat, lat, lon, rwi, pop_sum. From --inputs (or $MGPY2_ANALYSIS_INPUTS),
-laid out as analysis_handover/tables on branch input:
+laid out as analysis_handover/tables on branch input (the RWI cells only for rank="cells"):
     {inputs}/polyg_adm1_gini_disp_SSA.gpkg            regional Gini polygons (Kummu et al. 2025)
     {inputs}/RWI/{ISO}_relative_wealth_index.csv      RWI map cells (Chi et al. 2022)
 and affordability/tables/gni.csv (in the repository).
@@ -89,6 +95,16 @@ def percentile_from_cells(rwi, cells_rwi):
     return ranks[index]
 
 
+def percentile_from_people(rwi, population):
+    """Population percentile of each cluster: clusters ordered by RWI, p = (population in poorer
+    clusters + half the population with the same RWI) / total. Equal RWI, equal p."""
+    frame = pd.DataFrame({"rwi": np.asarray(rwi, dtype=float), "pop": np.asarray(population, dtype=float)})
+    by_rwi = frame.groupby("rwi", sort=True)["pop"].sum()
+    below = by_rwi.cumsum() - by_rwi
+    p_of_rwi = (below + 0.5 * by_rwi) / by_rwi.sum()
+    return frame["rwi"].map(p_of_rwi).to_numpy()
+
+
 # ---------------------------------------------------------------- inputs
 @dataclass(frozen=True)
 class AnalysisInputs:
@@ -102,7 +118,7 @@ class AnalysisInputs:
                    rwi_cells=root / "RWI" / f"{country.upper()}_relative_wealth_index.csv")
 
     def check(self, country: str):
-        missing = [str(p) for p in (self.gini_polygons, self.rwi_cells) if not p.exists()]
+        missing = [str(p) for p in (self.gini_polygons,) if not p.exists()]
         if missing:
             raise SystemExit(f"{country}: input file(s) not found: {', '.join(missing)}")
 
@@ -147,13 +163,18 @@ def assign_gini(sample: pd.DataFrame, polygons, country: str, year: str = GINI_Y
 
 # ---------------------------------------------------------------- the computation
 def compute_income(sample: pd.DataFrame, cells_rwi, gini: pd.Series, gni: tuple[float, float],
-                   gamma: float = GAMMA, p_clip=P_CLIP, calibration: str = "people") -> pd.DataFrame:
+                   gamma: float = GAMMA, p_clip=P_CLIP, calibration: str = "people",
+                   rank: str = "people") -> pd.DataFrame:
     """Percentile and income per person of every non-school row (NaN for schools).
 
+    rank: "people" ranks clusters by RWI over the population (decision 1); "cells" ranks them
+    among the RWI map cells, as income_add.py (needs cells_rwi).
     calibration: "people" scales incomes so that the population-weighted mean equals GNI per
     capita (decision 2); "clusters" uses the unweighted mean over clusters, as income_add.py."""
     if calibration not in ("people", "clusters"):
         raise ValueError(f"calibration must be 'people' or 'clusters', not {calibration!r}")
+    if rank not in ("people", "cells"):
+        raise ValueError(f"rank must be 'people' or 'cells', not {rank!r}")
     kind = cluster_type(sample["cat"])
     people = kind != "school"
     if sample.loc[people, "rwi"].isna().any():
@@ -162,13 +183,16 @@ def compute_income(sample: pd.DataFrame, cells_rwi, gini: pd.Series, gni: tuple[
     if gini[people].isna().any():
         raise SystemExit(f"Gini missing for {int(gini[people].isna().sum())} clusters")
 
-    weights = None
-    if calibration == "people":
-        weights = sample.loc[people, "pop_sum"].to_numpy(dtype=float)
-        if not (np.isfinite(weights).all() and (weights > 0).all()):
-            raise SystemExit("pop_sum must be positive for every non-school cluster")
+    population = sample.loc[people, "pop_sum"].to_numpy(dtype=float)
+    if (rank == "people" or calibration == "people") and not (np.isfinite(population).all() and (population > 0).all()):
+        raise SystemExit("pop_sum must be positive for every non-school cluster")
+    weights = population if calibration == "people" else None
 
-    p = np.clip(percentile_from_cells(sample.loc[people, "rwi"], cells_rwi), *p_clip)
+    if rank == "people":
+        p = percentile_from_people(sample.loc[people, "rwi"], population)
+    else:
+        p = percentile_from_cells(sample.loc[people, "rwi"], cells_rwi)
+    p = np.clip(p, *p_clip)
     out = pd.DataFrame(index=sample.index, data={"type": kind, "p": np.nan,
                                                  "income_nominal_pc": np.nan, "income_ppp_pc": np.nan})
     out.loc[people, "p"] = p
@@ -184,9 +208,8 @@ def run(sample: pd.DataFrame, country: str, inputs: AnalysisInputs) -> pd.DataFr
 
     inputs.check(country)
     polygons = gpd.read_file(inputs.gini_polygons)
-    cells = pd.read_csv(inputs.rwi_cells)["rwi"]
     gini = assign_gini(sample, polygons, country)
-    income = compute_income(sample, cells, gini["gini"], national_gni(country))
+    income = compute_income(sample, None, gini["gini"], national_gni(country))
     return pd.concat([sample, gini, income], axis=1)
 
 
