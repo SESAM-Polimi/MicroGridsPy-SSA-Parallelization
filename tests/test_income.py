@@ -66,14 +66,22 @@ def _sample():
                          "rwi": [-0.5, 0.4, -1.0, np.nan], "pop_sum": [5000.0, 20000.0, 300.0, 0.0]})
 
 
-def test_compute_income_calibrates_and_skips_schools():
+def test_compute_income_calibrates_on_people_and_skips_schools():
     s = _sample()
     out = income.compute_income(s, cells_rwi=np.linspace(-1.5, 1.5, 101), gini=pd.Series(0.45, index=s.index),
                                 gni=(1000.0, 3000.0))
     people = out["type"] != "school"
+    pop = s.loc[people, "pop_sum"]
     assert out.loc[~people, ["p", "income_nominal_pc"]].isna().all().all()
-    assert out.loc[people, "income_nominal_pc"].mean() == pytest.approx(1000.0)
-    assert out.loc[people, "income_ppp_pc"].mean() == pytest.approx(3000.0)
+    assert np.average(out.loc[people, "income_nominal_pc"], weights=pop) == pytest.approx(1000.0)
+    assert np.average(out.loc[people, "income_ppp_pc"], weights=pop) == pytest.approx(3000.0)
+
+
+def test_legacy_calibration_on_clusters():
+    s = _sample()
+    out = income.compute_income(s, np.linspace(-1.5, 1.5, 101), pd.Series(0.45, index=s.index), (1000.0, 3000.0),
+                                calibration="clusters")
+    assert out.loc[out["type"] != "school", "income_nominal_pc"].mean() == pytest.approx(1000.0)
     assert (np.diff(out.loc[[2, 0, 1], "income_nominal_pc"]) > 0).all()
 
 
@@ -116,6 +124,7 @@ def test_reproduces_matteo_ago():
     assert set(sample.loc[differs, "cat"]) - {"SPARSE_57"} <= set(sample.loc[sample.cat.str.startswith("SCHOOL"), "cat"])
     assert differs.sum() == 7
 
-    out = income.compute_income(sample, pd.read_csv(inputs.rwi_cells)["rwi"], ref["gini"], income.national_gni("AGO"))
+    out = income.compute_income(sample, pd.read_csv(inputs.rwi_cells)["rwi"], ref["gini"], income.national_gni("AGO"),
+                                calibration="clusters")
     for column in ("p", "income_nominal_pc", "income_ppp_pc"):
         np.testing.assert_allclose(out[column], ref[column], rtol=1e-12, equal_nan=True)

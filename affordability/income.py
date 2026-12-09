@@ -9,10 +9,12 @@ and its income per person is the value at p of a distribution with the regional 
 
     W(p) = W_lognormal(p) ** (1 - GAMMA) * W_pareto(p) ** GAMMA,    GAMMA = 0.32
 
-The incomes are then scaled so that their mean equals national GNI per capita (WDI, 2021),
-nominal (Atlas) and PPP. Schools get no income.
+The incomes are then scaled so that the mean income per person (clusters weighted by pop_sum)
+equals national GNI per capita (WDI, 2021), nominal (Atlas) and PPP: decision 2 of checklist
+D16. income_add.py used the unweighted mean over clusters (calibration="clusters"), which in
+AGO put the mean income per person at 1.86 times GNI. Schools get no income.
 
-Inputs, from the sample row: cat, lat, lon, rwi. From --inputs (or $MGPY2_ANALYSIS_INPUTS),
+Inputs, from the sample row: cat, lat, lon, rwi, pop_sum. From --inputs (or $MGPY2_ANALYSIS_INPUTS),
 laid out as analysis_handover/tables on branch input:
     {inputs}/polyg_adm1_gini_disp_SSA.gpkg            regional Gini polygons (Kummu et al. 2025)
     {inputs}/RWI/{ISO}_relative_wealth_index.csv      RWI map cells (Chi et al. 2022)
@@ -145,8 +147,13 @@ def assign_gini(sample: pd.DataFrame, polygons, country: str, year: str = GINI_Y
 
 # ---------------------------------------------------------------- the computation
 def compute_income(sample: pd.DataFrame, cells_rwi, gini: pd.Series, gni: tuple[float, float],
-                   gamma: float = GAMMA, p_clip=P_CLIP) -> pd.DataFrame:
-    """Percentile and income per person of every non-school row (NaN for schools)."""
+                   gamma: float = GAMMA, p_clip=P_CLIP, calibration: str = "people") -> pd.DataFrame:
+    """Percentile and income per person of every non-school row (NaN for schools).
+
+    calibration: "people" scales incomes so that the population-weighted mean equals GNI per
+    capita (decision 2); "clusters" uses the unweighted mean over clusters, as income_add.py."""
+    if calibration not in ("people", "clusters"):
+        raise ValueError(f"calibration must be 'people' or 'clusters', not {calibration!r}")
     kind = cluster_type(sample["cat"])
     people = kind != "school"
     if sample.loc[people, "rwi"].isna().any():
@@ -155,6 +162,12 @@ def compute_income(sample: pd.DataFrame, cells_rwi, gini: pd.Series, gni: tuple[
     if gini[people].isna().any():
         raise SystemExit(f"Gini missing for {int(gini[people].isna().sum())} clusters")
 
+    weights = None
+    if calibration == "people":
+        weights = sample.loc[people, "pop_sum"].to_numpy(dtype=float)
+        if not (np.isfinite(weights).all() and (weights > 0).all()):
+            raise SystemExit("pop_sum must be positive for every non-school cluster")
+
     p = np.clip(percentile_from_cells(sample.loc[people, "rwi"], cells_rwi), *p_clip)
     out = pd.DataFrame(index=sample.index, data={"type": kind, "p": np.nan,
                                                  "income_nominal_pc": np.nan, "income_ppp_pc": np.nan})
@@ -162,7 +175,7 @@ def compute_income(sample: pd.DataFrame, cells_rwi, gini: pd.Series, gni: tuple[
     for column, target in zip(("income_nominal_pc", "income_ppp_pc"), gni):
         # the scale cancels in the calibration below, so the raw values use the target mean
         raw = wealth(p, target, gini[people].to_numpy(), gamma)
-        out.loc[people, column] = raw * target / raw.mean()
+        out.loc[people, column] = raw * target / np.average(raw, weights=weights)
     return out
 
 
