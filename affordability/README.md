@@ -6,6 +6,7 @@ scripts on branch `input` (`analysis_handover/`).
 | Script | What it does |
 |---|---|
 | `income.py` | income per person, per household and per cluster (port of `income_add.py`) |
+| `wealth_groups.py` | income of each household tier inside a cluster, called by `income.py` |
 
 ## income.py
 
@@ -25,6 +26,8 @@ below) and `{ISO}_clusters_income_summary.json` (plausibility figures, also prin
 | `households`, `household_size` | households of the cluster (sum of `h_tier1..5`) and persons per household (UN DESA, as the generator) |
 | `income_*_hh` | income per household (household_c) |
 | `income_*_cluster` | income of the whole cluster |
+| `gini_within` | Gini used inside the cluster's region for the wealth groups |
+| `income_*_tier{k}_pc`, `income_*_tier{k}_hh` | income per person and per household of tier k (1 = poorest) inside the cluster; empty where the cluster has no tier-k households |
 
 Method, inspired by Hruschka et al. (2015) and adapted to gridded data:
 1. Clusters are ordered by RWI; a cluster's percentile `p` is the share of the country's
@@ -36,6 +39,14 @@ Method, inspired by Hruschka et al. (2015) and adapted to gridded data:
    own calibration against outliers.
 3. Incomes are scaled so that the mean income per person equals national GNI per capita
    (decision 2, D16). GNI per capita is kept as the national value for now (decision 3).
+
+4. Wealth groups (checklist D19): inside each cluster, people are spread with the same
+   mix around the cluster mean and cut into the cluster's own household tiers
+   (`h_tier1..5`); a tier's income is the mean of its slice, so the tiers average back to
+   the cluster mean. The spread uses a within-cluster Gini, one per region, set so that
+   inequality between the region's clusters plus inside them gives back the regional Gini.
+   Where the clusters alone already exceed it, the within-cluster Gini is floored at 0.01
+   and the region is listed in the summary.
 
 Matteo's original behaviour remains available as `rank="cells", calibration="clusters"` in
 `compute_income`, for the reproduction test.
@@ -58,5 +69,5 @@ Tests: `python -m pytest tests/test_income.py -q`. One test reproduces Matteo's
 `AGO_clusters_income.csv` and runs only with the inputs and his reference files
 (`MGPY2_ANALYSIS_INPUTS`, `MGPY2_INCOME_REFERENCE`).
 
-Not here yet: income by wealth group inside a cluster (the tier incomes of
-`affordability_analysis.py`), which comes with the port of that script.
+`affordability_analysis.py`'s own split (national tier shares, full regional Gini, income at
+the midpoint of each slice) is available as `tier_incomes(..., band="midpoint")` for comparison.

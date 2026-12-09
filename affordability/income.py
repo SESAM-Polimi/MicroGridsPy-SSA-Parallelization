@@ -3,7 +3,8 @@
     python affordability/income.py AGO --inputs /path/to/analysis_tables
 
 Output: income per person (_pc), per household (_hh) and per cluster (_cluster) for every
-non-school cluster, and a summary of plausibility figures (see affordability/README.md).
+non-school cluster, the income of each wealth group (household tier) inside it
+(wealth_groups.py), and a summary of plausibility figures (see affordability/README.md).
 
 Method (Hruschka et al. 2015, Bull World Health Organ 93:483-490, adapted to gridded data):
 each cluster gets a wealth percentile p from its Relative Wealth Index (RWI, Chi et al. 2022):
@@ -148,8 +149,10 @@ def assign_gini(sample: pd.DataFrame, polygons, country: str, year: str = GINI_Y
     nearest polygon with a value, measured in EPSG:3857 as in income_add.py."""
     import geopandas as gpd
 
-    regions = polygons[polygons["iso3"] == country][["Subnat", year, "geometry"]]
-    regions = regions.rename(columns={year: "gini", "Subnat": "gini_region"})
+    regions = polygons[polygons["iso3"] == country].copy()
+    # a country with a single national polygon has no Subnat (GNQ): name the region after the country
+    regions["Subnat"] = regions["Subnat"].fillna(regions["Country"])
+    regions = regions[["Subnat", year, "geometry"]].rename(columns={year: "gini", "Subnat": "gini_region"})
     points = gpd.GeoDataFrame(sample[["cat"]].copy(),
                               geometry=gpd.points_from_xy(sample["lon"], sample["lat"]), crs="EPSG:4326")
     inside = gpd.sjoin(points, regions.to_crs(points.crs), how="left", predicate="intersects")
@@ -239,6 +242,8 @@ def weighted_quantile(values, weights, q):
 
 
 def weighted_gini(values, weights):
+    if len(values) == 0:
+        return float("nan")
     order = np.argsort(values)
     values, weights = np.asarray(values)[order], np.asarray(weights)[order]
     people = np.cumsum(weights) / weights.sum()
@@ -254,7 +259,7 @@ def summarise(result: pd.DataFrame, country: str, gni: tuple[float, float]) -> d
     w = result.loc[people, "pop_sum"].to_numpy(float)
     x = result.loc[people, "income_nominal_pc"].to_numpy(float)
     p = result.loc[people, "p"].to_numpy(float)
-    return {
+    summary = {
         "country": country, "clusters": int(people.sum()), "population": float(w.sum()),
         "households": float(result.loc[people, "households"].sum()),
         "gni_nominal_pc": gni[0], "gni_ppp_pc": gni[1],
@@ -265,6 +270,14 @@ def summarise(result: pd.DataFrame, country: str, gni: tuple[float, float]) -> d
         "gini_between_clusters": weighted_gini(x, w),
         "population_at_clip_pct": float(100 * w[(p <= P_CLIP[0]) | (p >= P_CLIP[1])].sum() / w.sum()),
     }
+    if "income_nominal_tier1_pc" in result:
+        from wealth_groups import overall_gini_with_tiers
+        regions = result.attrs.get("gini_within_by_region")
+        summary["gini_with_wealth_groups"] = overall_gini_with_tiers(result)
+        if regions is not None:
+            summary["gini_within_range"] = [float(regions["gini_within"].min()), float(regions["gini_within"].max())]
+            summary["regions_where_clusters_exceed_regional_gini"] = regions.loc[~regions["gini_within_reached"], "gini_region"].astype(str).tolist()
+    return summary
 
 
 def run(sample: pd.DataFrame, country: str, inputs: AnalysisInputs) -> pd.DataFrame:
@@ -275,7 +288,12 @@ def run(sample: pd.DataFrame, country: str, inputs: AnalysisInputs) -> pd.DataFr
     gini = assign_gini(sample, polygons, country)
     income = compute_income(sample, None, gini["gini"], national_gni(country))
     levels = add_levels(sample, income, household_size(country))
-    return pd.concat([sample, gini, income, levels], axis=1)
+    result = pd.concat([sample, gini, income, levels], axis=1)
+    from wealth_groups import add_wealth_groups
+    groups, regions = add_wealth_groups(result)
+    result = pd.concat([result, groups], axis=1)
+    result.attrs["gini_within_by_region"] = regions
+    return result
 
 
 def main(argv=None):
@@ -301,6 +319,9 @@ def main(argv=None):
           f"median {summary['median_nominal_pc']:,.0f}, P10 {summary['p10_nominal_pc']:,.0f}, P90 {summary['p90_nominal_pc']:,.0f}")
     print(f"  Gini between clusters {summary['gini_between_clusters']:.2f} (regional Gini in {summary['gini_in']:.2f}); "
           f"population at the percentile clip {summary['population_at_clip_pct']:.1f} %")
+    if "gini_with_wealth_groups" in summary:
+        print(f"  with the wealth groups inside clusters: Gini {summary['gini_with_wealth_groups']:.2f}; "
+              f"within-cluster Gini {summary['gini_within_range'][0]:.2f}-{summary['gini_within_range'][1]:.2f}")
 
 
 if __name__ == "__main__":

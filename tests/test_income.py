@@ -111,7 +111,8 @@ def test_missing_rwi_stops():
 def test_assign_gini_inside_border_and_nearest():
     gpd = pytest.importorskip("geopandas")
     from shapely.geometry import box
-    polygons = gpd.GeoDataFrame({"iso3": ["XXX", "XXX"], "Subnat": ["West", "East"], "2021": [0.40, 0.50]},
+    polygons = gpd.GeoDataFrame({"iso3": ["XXX", "XXX"], "Country": ["X", "X"], "Subnat": ["West", "East"],
+                                 "2021": [0.40, 0.50]},
                                 geometry=[box(0, 0, 1, 1), box(1, 0, 2, 1)], crs="EPSG:4326")
     s = pd.DataFrame({"cat": ["GHSL_1", "GHSL_2", "SPARSE_1", "SCHOOL_1"],
                       "lon": [0.5, 1.0, 2.01, 5.0], "lat": [0.5, 0.5, 0.5, 0.5]})
@@ -120,6 +121,15 @@ def test_assign_gini_inside_border_and_nearest():
     assert g.loc[1, "gini"] in (0.40, 0.50)                        # on the border: one polygon, no failure
     assert g.loc[2, "gini"] == 0.50 and g.loc[2, "gini_from"] == "nearest polygon"
     assert np.isnan(g.loc[3, "gini"])                              # schools are not given a fallback
+
+
+def test_single_national_polygon_gets_the_country_as_region():
+    gpd = pytest.importorskip("geopandas")
+    from shapely.geometry import box
+    polygons = gpd.GeoDataFrame({"iso3": ["YYY"], "Country": ["Yland"], "Subnat": [None], "2021": [0.47]},
+                                geometry=[box(0, 0, 1, 1)], crs="EPSG:4326")
+    g = income.assign_gini(pd.DataFrame({"cat": ["GHSL_1"], "lon": [0.5], "lat": [0.5]}), polygons, "YYY")
+    assert g.loc[0, "gini_region"] == "Yland" and g.loc[0, "gini"] == 0.47
 
 
 @pytest.mark.skipif(not (os.environ.get(income.INPUTS_ENV) and os.environ.get("MGPY2_INCOME_REFERENCE")),
@@ -169,3 +179,4 @@ def test_weighted_gini_and_quantile():
     assert income.weighted_gini([0.0, 1.0], [1, 1]) == pytest.approx(0.5)            # two people, one has all
     assert income.weighted_gini([1.0, 3.0], [1, 1]) == pytest.approx(income.weighted_gini([1.0, 1.0, 3.0, 3.0], [1, 1, 1, 1]))
     assert income.weighted_quantile([1.0, 2.0, 3.0], [1, 1, 1], 0.5) == pytest.approx(2.0)
+    assert np.isnan(income.weighted_gini([], []))
