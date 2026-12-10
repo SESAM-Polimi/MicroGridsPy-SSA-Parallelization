@@ -37,6 +37,7 @@ import rasterio
 from rasterio import features
 from scipy.ndimage import label
 from scipy.spatial import cKDTree
+from scipy.special import ndtr
 from shapely.geometry import Point
 
 
@@ -138,21 +139,32 @@ def finest_admin_level(gadm_path):
     raise ValueError(f"No administrative layer found: {gadm_path}")
 
 
+# Tier limits on the HDI-shifted RWI scale. Tiers 1 and 5 are open-ended: a household
+# poorer than -1.5 is tier 1 and one richer than 1.5 is tier 5, however far out it lies.
+TIER_EDGES = np.array([-np.inf, -1.5, -0.5, 0.5, 1.5, np.inf])
+
+
 def allocate_households(rwi, rwi_std, households, adjustment):
+    """Split a cluster's households into the five wealth tiers.
+
+    Household wealth in the cluster is taken as normal, centred on the cluster RWI plus the
+    country's HDI shift, with the RWI standard deviation of its admin unit (at least 0.1).
+    Each tier gets the probability of its interval, computed exactly with the normal CDF,
+    times the households; rounding uses largest remainders, so the counts add up.
+
+    Until Dec 2026 the shares came from a 1,000-point grid on [-3, 3] with closed bins
+    [-2.5, 2.5]: mass outside the bins was dropped and those households were spread
+    round-robin over all five tiers by the rounding loop (checklist I14).
+    """
     standard_deviation = max(float(rwi_std), 0.1)
-    x_values = np.linspace(-3.0, 3.0, 1000)
     center = float(rwi) + adjustment
-    pdf = np.exp(-0.5 * ((x_values - center) / standard_deviation) ** 2)
-    pdf /= pdf.sum()
-    bins = [-2.5, -1.5, -0.5, 0.5, 1.5, 2.5]
-    raw = np.array([
-        pdf[(x_values >= bins[i]) & (x_values < bins[i + 1])].sum() * households
-        for i in range(5)
-    ])
+    shares = np.diff(ndtr((TIER_EDGES - center) / standard_deviation))   # sums to 1
+    raw = shares * households
     result = np.floor(raw).astype(int)
-    order = np.argsort(-(raw - result))
-    for index in range(int(households - result.sum())):
-        result[order[index % len(order)]] += 1
+    short = int(households - result.sum())
+    # Floors lose less than 1 household per tier, so at most 4 are left to place.
+    assert 0 <= short < len(result), short
+    result[np.argsort(-(raw - result), kind="stable")[:short]] += 1
     return result.tolist()
 
 
