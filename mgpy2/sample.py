@@ -55,7 +55,10 @@ def check_unique_ids(df: pd.DataFrame, path: Path | str = "sample") -> None:
     if "cat" not in df.columns:
         raise SystemExit(f"{path}: no 'cat' column (cluster id).")
     ids = df["cat"].astype(str).str.strip()
-    blank = df.index[ids.isin(["", "nan"])].tolist()
+    # Ask pandas whether a cell is missing instead of matching the text "nan": astype(str)
+    # turns NaN into "nan" in pandas 2 but leaves it NaN in pandas 3, so a text test only
+    # works on one of them.
+    blank = df.index[df["cat"].isna() | ids.eq("")].tolist()
     if blank:
         raise SystemExit(f"{path}: rows without a cluster id (task ids {blank[:5]}).")
     repeated = ids[ids.duplicated(keep=False)]
