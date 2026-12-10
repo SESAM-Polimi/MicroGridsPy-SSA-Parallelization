@@ -49,5 +49,20 @@
       "bytes": 1191,
       "sha256": "9b3530e60ec0abef0e336863368987cd0434027428e08c6b917048b15b2e86e9"
     }
-  }
+  },
+  "patches": [
+    {
+      "date": "2026-12-10",
+      "columns": [
+        "h_tier1",
+        "h_tier2",
+        "h_tier3",
+        "h_tier4",
+        "h_tier5"
+      ],
+      "code_commit": "0f672506d1992b6b4edf0d7945111468b5ca9e8a",
+      "checklist": "I14",
+      "note": "open-ended tiers 1 and 5, exact normal shares"
+    }
+  ]
 }
