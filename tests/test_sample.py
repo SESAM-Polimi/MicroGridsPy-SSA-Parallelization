@@ -36,3 +36,9 @@ def test_duplicate_hidden_by_a_comment_is_fine(tmp_path):
 def test_missing_cluster_id_stops(tmp_path):
     with pytest.raises(SystemExit, match="without a cluster id"):
         load_sample(_write(tmp_path, ["GHSL_1,1,1", ",2,2"]))
+
+
+def test_blank_cluster_id_stops(tmp_path):
+    """A cell holding only spaces is not an id either."""
+    with pytest.raises(SystemExit, match="without a cluster id"):
+        load_sample(_write(tmp_path, ["GHSL_1,1,1", '"  ",2,2']))
